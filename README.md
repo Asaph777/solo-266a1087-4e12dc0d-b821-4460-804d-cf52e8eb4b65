@@ -23,6 +23,8 @@
    可立即在同一连接上开新流下载。
 7. 页面实时显示每路流的**已消费字节、待消费（缓冲）字节、接收窗口余量和
    SHA-256 校验结果**，并提供已完成文件的下载入口。
+8. 运维从联调页取 file-a 时，发送端在**同一条连接**上用 `PUSH_PROMISE`
+   预推配套制品 file-b（详见下文「配套制品 PUSH_PROMISE 预推」）。
 
 ## 目录结构
 
@@ -42,6 +44,7 @@
 │   └── templates/index.html  # 状态面板（自动 1s 轮询）
 └── tests/
     ├── e2e_test.py           # 36 项端到端断言
+    ├── push_companion_test.py # 92 项 PUSH_PROMISE 取件/补取/丢弃断言
     └── frame_stress_test.py  # 帧级单连接验证 + 4 路并发/取消压力测试
 ```
 
@@ -57,6 +60,9 @@ docker compose up --build
 
 页面操作顺序建议：
 
+0. 点 **启动取件组（file-a + 预推 file-b）**，再点 **取配套制品**，
+   观察推送流在传时被直接取用、来源标为 PUSH_PROMISE；复位后再次启动，
+   若推送尚未到达就点取件，则会立即同连接发普通 GET，晚到的推送被丢弃；
 1. 点 **启动演示（同一连接开两路）**；
 2. 观察流 3 缓冲撑到 65,536、流接收窗口余量变 0，而流 1 已完成、哈希一致；
 3. 点流 3 的 **继续（沿原流收齐）**，文件收齐后 SHA-256 显示一致，可下载；
@@ -88,9 +94,14 @@ python receiver/app.py
 # 端到端（自动起停发送端，含 Flask API 冒烟，36 项断言）
 python tests/e2e_test.py
 
+# 配套制品 PUSH_PROMISE 取件专项（92 项断言，含补取/丢弃/失败路径）
+python tests/push_companion_test.py
+
 # 帧级抓包 + 4 路并发取消压力测试
 python tests/frame_stress_test.py
 ```
+
+或 `bash tests/run_all.sh` 一次跑全部。
 
 ## HTTP API 速览
 
@@ -100,9 +111,36 @@ python tests/frame_stress_test.py
 | `POST` | `/api/resume/<stream_id>` | 继续暂停流，沿原流收齐并校验 |
 | `POST` | `/api/cancel/<stream_id>` | RST_STREAM 取消，释放缓冲/句柄，连接保持 |
 | `POST` | `/api/open` | body `{"file_name":"file-a"}`，同连接新开一路 |
-| `POST` | `/api/reset` | 关闭连接、清空所有流，下次启动重新建连 |
-| `GET` | `/api/status` | 全部流的消费/缓冲/窗口/哈希状态与事件日志 |
+| `POST` | `/api/group/start` | 一次只跑一组：请求 file-a，并请发送端 `PUSH_PROMISE` 预推 file-b |
+| `POST` | `/api/group/fetch` | 取配套制品：推送在传就接着收 / 复用已校验副本 / 否则立即同连接 GET |
+| `POST` | `/api/reset` | 关闭连接、清空所有流与取件组，下次启动重新建连 |
+| `GET` | `/api/status` | 全部流的消费/缓冲/窗口/哈希状态、取件组状态与事件日志 |
 | `GET` | `/download/<stream_id>` | 下载该流落盘的完整文件 |
+| `GET` | `/download/companion` | 仅当配套制品已取用且校验通过时可下载（`Content-Disposition` 标明来源） |
+
+## 配套制品 PUSH_PROMISE 预推
+
+运维从联调页下载 file-a 时，发送端在**同一条 HTTP/2 连接**上通过
+`PUSH_PROMISE` 提前推送配套制品 file-b（推送流使用偶数号，发送端在响应
+file-a 之前先发 `PUSH_PROMISE`，随后两个流并发传输）。
+
+| 场景 | 行为 |
+| --- | --- |
+| 点「取配套制品」时本次推送仍在传 | 取用该推送流：先把 64 KiB 缓冲消费落盘，再沿原流收齐；**不另开流** |
+| 已有校验通过的副本（推送或 GET） | 直接复用，**不另开流** |
+| 推送还没到、也不存在已校验副本 | 立即在**同一连接**发普通 GET，并丢弃随后才到的本次推送（未结束则 `RST_STREAM`） |
+| 已取用的推送被重置 | 自动补发一次普通 GET |
+| 已取用的推送 SHA-256 校验失败 | 自动补发一次普通 GET |
+| 同组重复点取用 | 不再开新流，沿用当前副本/在途 GET |
+| 普通 GET 失败（非 200 / 被重置） | 组状态置为 `failed`，页面提示取件失败 |
+| 取件期间连接断开 | 组状态置为 `failed`，页面提示取件失败 |
+| 原有 file-a 下载 | 与取件并发进行，互不影响 |
+
+- 推送流同样受「每流 64 KiB 未消费缓冲」约束：未取用前只进缓冲、不回窗口，
+  因此它稳定地停在 64 KiB，取件时再按流控窗口继续拉取。
+- 页面与 `/api/status` 会标出每个流的 `role`（`push` / `companion_get` /
+  `request`）与 `source`（`push` / `get`）；下载入口只对「已取用且校验通过」
+  的配套制品开放，并注明来源是 PUSH_PROMISE 还是普通 GET。
 
 ## 关键设计说明
 

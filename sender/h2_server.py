@@ -169,6 +169,8 @@ class H2ConnectionHandler(threading.Thread):
         self.lock = threading.RLock()
         self._senders: dict[int, StreamSender] = {}
         self.closed = False
+        # 推送流使用偶数号，由服务端分配
+        self._next_push_stream_id = 2
 
     def flush(self) -> None:
         """把 h2 缓冲的全部字节刷到 socket，调用方须持有 lock。"""
@@ -235,8 +237,44 @@ class H2ConnectionHandler(threading.Thread):
             )
             return
         LOG.info("serving %s on stream %s", file_name, stream_id)
+        # 本端在响应头之前先发 PUSH_PROMISE：让配套制品与主文件并发、
+        # 且在接收端点击取件前就已开始传输（接收端只缓冲不消费）
+        companion = headers.get("x-push-companion")
+        if companion:
+            self._push_companion(stream_id, companion)
         sender = StreamSender(self, stream_id, file_name, spec)
         self._senders[stream_id] = sender
+        sender.start()
+
+    def _push_companion(self, parent_stream_id: int, file_name: str) -> None:
+        """在父流上发 PUSH_PROMISE，并立即开始向推送流发送配套制品。"""
+        spec = self.manifest["files"].get(file_name)
+        if spec is None:
+            LOG.info("companion %s not in manifest, skip push", file_name)
+            return
+        promised_stream_id = self._next_push_stream_id
+        self._next_push_stream_id += 2
+        try:
+            self.conn.push_stream(
+                parent_stream_id,
+                promised_stream_id,
+                [
+                    (":method", "GET"),
+                    (":path", f"/files/{file_name}"),
+                    (":scheme", "http"),
+                    (":authority", "sender"),
+                ],
+            )
+        except Exception as exc:
+            # 对端在 SETTINGS 中禁用了 push：静默降级，由接收端改走 GET
+            LOG.info("PUSH_PROMISE for %s on stream %s refused: %s",
+                     file_name, parent_stream_id, exc)
+            return
+        self.flush()
+        LOG.info("PUSH_PROMISE %s promised stream %s (parent %s)",
+                 file_name, promised_stream_id, parent_stream_id)
+        sender = StreamSender(self, promised_stream_id, file_name, spec)
+        self._senders[promised_stream_id] = sender
         sender.start()
 
     def _shutdown(self) -> None:

@@ -7,7 +7,7 @@ import os
 
 from flask import Flask, jsonify, render_template, request, send_file
 
-from h2_client import H2ClientManager
+from h2_client import H2ClientManager, GroupExistsError, GroupNotFoundError
 
 logging.basicConfig(
     level=os.environ.get("H2DEMO_LOG_LEVEL", "INFO"),
@@ -62,6 +62,50 @@ def open_stream():
         return jsonify({"error": str(exc)}), 502
 
 
+@app.post("/api/group/start")
+def start_group():
+    """启动唯一一组取件：请求 file-a 并请发送端 PUSH_PROMISE 预推 file-b。"""
+    body = request.get_json(silent=True) or {}
+    try:
+        return jsonify(manager.start_group(
+            primary_file=body.get("primary_file", "file-a"),
+            companion_file=body.get("companion_file", "file-b"),
+            request_push=bool(body.get("request_push", True)),
+        ))
+    except GroupExistsError as exc:
+        return jsonify({"error": str(exc)}), 409
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
+    except OSError as exc:
+        return jsonify({"error": str(exc)}), 502
+
+
+@app.post("/api/group/fetch")
+def fetch_companion():
+    """取配套制品：推送在传就接着收 / 复用已校验副本 / 否则立即 GET。"""
+    try:
+        return jsonify(manager.fetch_companion())
+    except GroupNotFoundError as exc:
+        return jsonify({"error": str(exc)}), 404
+    except OSError as exc:
+        return jsonify({"error": f"取件失败：{exc}"}), 502
+
+
+@app.get("/download/companion")
+def download_companion():
+    """仅当配套制品已取用且校验通过时提供下载。"""
+    info = manager.companion_download_info()
+    if info is None:
+        return "配套制品尚未取用或未通过 SHA-256 校验", 404
+    if not os.path.exists(info["output_path"]):
+        return "本地文件已被清理", 404
+    return send_file(
+        info["output_path"],
+        as_attachment=True,
+        download_name=f"{info['file_name']}-via-{info['source']}",
+    )
+
+
 @app.post("/api/reset")
 def reset_demo():
     return jsonify(manager.reset_demo())
@@ -80,6 +124,11 @@ def download(stream_id: int):
     )
     if snap is None or not snap.get("output_path") or snap["status"] != "completed":
         return "该流尚无已完成的本地文件", 404
+    # 推送流/配套 GET 流只能通过「已取用且校验通过」的配套制品入口下载
+    if snap.get("role") in ("push", "companion_get"):
+        info = manager.companion_download_info()
+        if info is None or info["stream_id"] != stream_id:
+            return "该配套制品尚未取用或未通过 SHA-256 校验", 404
     if not os.path.exists(snap["output_path"]):
         return "本地文件已被清理", 404
     return send_file(

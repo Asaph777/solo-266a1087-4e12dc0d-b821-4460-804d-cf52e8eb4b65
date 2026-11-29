@@ -4,5 +4,7 @@ __pycache__/
 *.pyc
 tests/_data/
 tests/_data2/
+tests/_data_push/
 tests/_downloads/
+tests/_downloads_push/
 *.log

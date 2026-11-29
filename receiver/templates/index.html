@@ -65,18 +65,35 @@
   }
   .errbox { color: var(--err); margin: 8px 0; }
   .hint { color: var(--muted); font-size: 12px; margin-top: 8px; }
+  .group {
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 12px; padding: 16px; margin-bottom: 16px;
+  }
+  .group h3 { margin: 0 0 10px; font-size: 15px; display: flex; gap: 10px; align-items: center; }
+  .badge.push { background: #4c1d95; color: #c4b5fd; }
+  .badge.get { background: #164e63; color: #67e8f9; }
+  .badge.receiving_push { background: #4c1d95; color: #c4b5fd; }
+  .badge.fetching_get { background: #164e63; color: #67e8f9; }
+  .badge.started { background: #1d4ed8; }
+  .badge.discarded { background: #334155; color: var(--muted); }
+  .group .actions { margin-top: 10px; }
+  .srcline { font-size: 12px; color: var(--muted); }
 </style>
 </head>
 <body>
 <h1>HTTP/2 单连接多路复用 · 流控联调台</h1>
 <div class="sub">
   两份内置文件均 &gt; 64 KiB；接收端每路最多暂存 64 KiB 未消费正文。
-  file-b 从暂停状态启动，流窗口耗尽后 file-a 仍沿同一连接下载完毕。
+  file-b 从暂停状态启动，流窗口耗尽后 file-a 仍沿同一连接下载完毕。<br>
+  配套制品取件：同连接请求 file-a 时用 PUSH_PROMISE 预推 file-b；
+  点「取配套制品」时推送在传就接着收，已有校验副本直接用，否则立即同连接 GET。
 </div>
 
 <div class="toolbar">
-  <button id="btn-start">启动演示（同一连接开两路）</button>
+  <button id="btn-group-start">启动取件组（file-a + 预推 file-b）</button>
+  <button id="btn-group-fetch">取配套制品</button>
   <button id="btn-reset" class="secondary">复位（关闭连接重来）</button>
+  <button id="btn-start" class="secondary">启动演示（同一连接开两路）</button>
   <button id="btn-open-a" class="secondary">同连接新开 file-a 流</button>
   <button id="btn-open-b" class="secondary">同连接新开 file-b 流</button>
 </div>
@@ -84,6 +101,8 @@
 <div class="conn"><span id="conn-dot" class="dot"></span><span id="conn-text">未连接</span>
   <span style="color:var(--muted)">| 连接级接收窗口余量：<b id="conn-window">-</b></span></div>
 <div id="err" class="errbox"></div>
+
+<div id="group"></div>
 
 <div class="grid" id="streams"></div>
 
@@ -114,6 +133,12 @@ function pct(part, total) {
 function renderStream(s) {
   const pausedBadge = s.paused && s.status === 'open'
       ? '<span class="badge paused">暂停中</span>' : '';
+  const roleBadge = s.role === 'push'
+      ? `<span class="badge ${s.discard ? 'discarded' : 'push'}">${
+          s.discard ? '推送·已丢弃' : s.adopted ? '推送·已取用' : '推送·预推'
+        }</span>`
+      : s.role === 'companion_get'
+      ? '<span class="badge get">普通 GET</span>' : '';
   const winTotal = s.max_buffered;
   const winUsed = s.max_buffered - s.receiver_window_remaining;
   let hashHtml = '-';
@@ -123,14 +148,20 @@ function renderStream(s) {
       : `<span class="hash bad">✘ SHA-256 校验不一致</span><div class="hash">期望: ${s.expected_sha256 || '-'}</div>`;
   } else if (s.expected_sha256) {
     hashHtml = `<span class="hash">待校验 …</span>`;
+  } else if (s.role === 'push' && s.discard) {
+    hashHtml = '<span class="hash">本次推送已丢弃，改走普通 GET</span>';
   }
-  const canResume = s.paused && s.status === 'open';
-  const canCancel = s.status === 'open';
-  const canDownload = s.status === 'completed';
+  const canResume = s.paused && s.status === 'open' && s.role !== 'push';
+  const canCancel = s.status === 'open' && s.role !== 'push';
+  const canDownload = s.status === 'completed' && s.role !== 'push'
+      && s.role !== 'companion_get';
+  const sourceTags = s.source
+      ? `<span class="srcline">来源：${s.source === 'push' ? 'PUSH_PROMISE' : '普通 GET'}</span>`
+      : '';
   return `
   <div class="card">
     <h3>流 #${s.stream_id} · ${s.file_name}
-      <span>${pausedBadge}<span class="badge ${s.status}">${
+      <span>${roleBadge}${pausedBadge}<span class="badge ${s.status}">${
         {open:'进行中', completed:'已完成', canceled:'已取消', failed:'失败'}[s.status] || s.status
       }</span></span>
     </h3>
@@ -138,6 +169,7 @@ function renderStream(s) {
       <span class="k">已消费字节</span><b>${fmt(s.consumed)}${s.total ? ' / ' + fmt(s.total) : ''}</b>
       <span class="k">待消费(缓冲)</span><b>${fmt(s.buffered)} / ${fmt(s.max_buffered)} 字节</b>
       <span class="k">流接收窗口余量</span><b>${fmt(s.receiver_window_remaining)} 字节</b>
+      ${sourceTags ? `<span class="k">来源</span><b>${sourceTags}</b>` : ''}
     </div>
     <div class="bar" title="消费进度"><i style="width:${pct(s.consumed, s.total)}%"></i></div>
     <div class="bar buf" title="未消费缓冲占 64KiB 上限的比例">
@@ -154,6 +186,47 @@ function renderStream(s) {
   </div>`;
 }
 
+function renderGroup(g) {
+  if (!g) {
+    return '<div class="hint">尚未启动取件组。点「启动取件组」在同一连接请求 file-a，'
+      + '并让发送端用 PUSH_PROMISE 预推 file-b。</div>';
+  }
+  const statusText = {
+    started:'已启动', receiving_push:'接收推送中', fetching_get:'普通 GET 取件中',
+    completed:'已完成', failed:'取件失败'
+  }[g.status] || g.status;
+  const source = g.validated
+      ? (g.used_source === 'push'
+          ? '<span class="badge push">来源：PUSH_PROMISE</span>'
+          : '<span class="badge get">来源：普通 GET</span>')
+      : '';
+  const downloadBtn = g.downloadable
+      ? `<button class="secondary" onclick="window.location='/download/companion'">下载配套制品（${g.used_source === 'push' ? '来自推送' : '来自 GET'}）</button>`
+      : `<button class="secondary" disabled title="只有已取用且校验通过才可下载">下载配套制品</button>`;
+  return `
+  <div class="group">
+    <h3>取件组 #${g.group_id} · 配套制品 ${g.companion_file}
+      <span class="badge ${g.status}">${statusText}</span>${source}
+    </h3>
+    <div class="kv">
+      <span class="k">主文件流</span><b>#${g.primary_stream_id ?? '-'}（file-a，原下载不受影响）</b>
+      <span class="k">推送流</span><b>#${g.push_stream_id ?? '-'}</b>
+      <span class="k">普通 GET 流</span><b>#${g.get_stream_id ?? '-'}</b>
+      <span class="k">当前说明</span><b>${g.note || '-'}</b>
+    </div>
+    ${g.error ? `<div class="errbox">${g.error}</div>` : ''}
+    <div class="actions">
+      <button ${g.status === 'completed' ? 'disabled' : ''}
+        onclick="act('/api/group/fetch')">取配套制品</button>
+      ${downloadBtn}
+    </div>
+    <div class="hint">
+      推送还在传就接着收；已有校验通过的副本直接复用；两者都没有时立即在同连接发普通 GET，
+      随后才到的推送会被丢弃/取消。已取用的推送被重置或校验失败时自动补取一次普通 GET。
+    </div>
+  </div>`;
+}
+
 async function act(url) { await call(url); await poll(); }
 
 async function poll() {
@@ -164,11 +237,14 @@ async function poll() {
   $('conn-window').textContent = st.connection_inbound_window === null
       ? '-' : fmt(st.connection_inbound_window) + ' 字节';
   if (st.connect_error) $('err').textContent = st.connect_error;
+  $('group').innerHTML = renderGroup(st.group);
   $('streams').innerHTML = st.streams.map(renderStream).join('')
       || '<div class="hint">点击「启动演示」开始。</div>';
   $('logs').textContent = st.logs.slice().reverse().join('\n');
 }
 
+$('btn-group-start').onclick = async () => { await call('/api/group/start', {primary_file:'file-a', companion_file:'file-b', request_push:true}); await poll(); };
+$('btn-group-fetch').onclick = async () => { await call('/api/group/fetch'); await poll(); };
 $('btn-start').onclick = async () => { await call('/api/start'); await poll(); };
 $('btn-reset').onclick = async () => { await call('/api/reset'); await poll(); };
 $('btn-open-a').onclick = async () => { await call('/api/open', {file_name:'file-a'}); await poll(); };
